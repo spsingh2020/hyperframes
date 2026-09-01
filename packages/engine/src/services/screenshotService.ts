@@ -376,11 +376,25 @@ export async function removeDomLayerMask(page: Page, extraHideIds: string[]): Pr
 
 export async function injectVideoFramesBatch(
   page: Page,
-  updates: Array<{ videoId: string; dataUri: string }>,
+  updates: Array<{
+    videoId: string;
+    dataUri: string;
+    /** Loop seam cross-fade frame blended over the base frame — see
+     *  `FrameLookupTable.loopSeamOverlay`. `null`/absent hides the
+     *  overlay `<img>` if one exists from a previous seam window. */
+    overlay?: { dataUri: string; opacity: number } | null;
+  }>,
 ): Promise<void> {
   if (updates.length === 0) return;
   await page.evaluate(
-    async (items: Array<{ videoId: string; dataUri: string }>, visualProperties: string[]) => {
+    async (
+      items: Array<{
+        videoId: string;
+        dataUri: string;
+        overlay?: { dataUri: string; opacity: number } | null;
+      }>,
+      visualProperties: string[],
+    ) => {
       const pendingDecodes: Array<Promise<void>> = [];
       for (const item of items) {
         const video = document.getElementById(item.videoId) as HTMLVideoElement | null;
@@ -465,6 +479,40 @@ export async function injectVideoFramesBatch(
         }
         img.style.opacity = String(computedOpacity);
         img.style.visibility = "visible";
+
+        // Loop seam cross-fade overlay: a SECOND frame image stacked on the
+        // base one, blending the clip's head over its tail across a loop
+        // wrap. Sits directly after the base <img> so it paints above it
+        // with identical geometry (cssText clone). Its opacity multiplies
+        // the video's own GSAP-controlled opacity, so a faded-out video
+        // never shows a full-strength seam blend.
+        const overlayId = `__render_frame_overlay_${item.videoId}__`;
+        let overlayImg = document.getElementById(overlayId) as HTMLImageElement | null;
+        if (item.overlay) {
+          if (!overlayImg) {
+            overlayImg = document.createElement("img");
+            overlayImg.classList.add("__render_frame_overlay__");
+            overlayImg.id = overlayId;
+            img.parentNode?.insertBefore(overlayImg, img.nextSibling);
+          }
+          overlayImg.style.cssText = img.style.cssText;
+          overlayImg.style.pointerEvents = "none";
+          overlayImg.decoding = "sync";
+          if (overlayImg.getAttribute("src") !== item.overlay.dataUri) {
+            overlayImg.src = item.overlay.dataUri;
+            pendingDecodes.push(
+              overlayImg
+                .decode()
+                .catch(() => undefined)
+                .then(() => undefined),
+            );
+          }
+          overlayImg.style.opacity = String(computedOpacity * item.overlay.opacity);
+          overlayImg.style.visibility = "visible";
+        } else if (overlayImg) {
+          overlayImg.style.visibility = "hidden";
+        }
+
         // Hide the native <video> with visibility only — never clobber inline
         // opacity, so subsequent reads (and queryElementStacking) see the real
         // GSAP-controlled value.
@@ -509,6 +557,14 @@ export async function syncVideoFrameVisibility(
         video.style.setProperty("pointer-events", "none", "important");
         if (hasImg) {
           img.style.visibility = "hidden";
+        }
+        // The loop seam overlay follows its video out of the active set. An
+        // ACTIVE video's overlay is deliberately not touched here — its
+        // visibility tracks whether a seam window is open, which only
+        // injectVideoFramesBatch knows.
+        const overlayImg = document.getElementById(`__render_frame_overlay_${video.id}__`);
+        if (overlayImg) {
+          (overlayImg as HTMLElement).style.visibility = "hidden";
         }
       }
     }

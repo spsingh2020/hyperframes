@@ -172,6 +172,20 @@ describe("parseVideoElements", () => {
     });
   });
 
+  it("parses data-xfade-sec into xfadeSec, ignoring absent / zero / junk values", () => {
+    const html = `
+      <video id="fades" src="a.mp4" loop data-xfade-sec="0.2"></video>
+      <video id="plain" src="b.mp4" loop></video>
+      <video id="zero" src="c.mp4" loop data-xfade-sec="0"></video>
+      <video id="junk" src="d.mp4" loop data-xfade-sec="wat"></video>
+    `;
+    const videos = parseVideoElements(html);
+    expect(videos.find((v) => v.id === "fades")?.xfadeSec).toBe(0.2);
+    expect(videos.find((v) => v.id === "plain")?.xfadeSec).toBeUndefined();
+    expect(videos.find((v) => v.id === "zero")?.xfadeSec).toBeUndefined();
+    expect(videos.find((v) => v.id === "junk")?.xfadeSec).toBeUndefined();
+  });
+
   it("preserves looped timed video semantics for render frame lookup", () => {
     const videos = parseVideoElements(
       '<video id="hero" src="clip.webm" data-start="2" data-duration="5" loop></video>',
@@ -257,6 +271,79 @@ describe("FrameLookupTable", () => {
 
     expect(table.getActiveFramePayloads(0.5).has("hero")).toBe(true);
     expect(table.getActiveFramePayloads(1.5).has("hero")).toBe(false);
+  });
+
+  describe("loop seam cross-fade overlay", () => {
+    // 30 frames @ 30fps → a 1s loop. xfadeSec 0.25 == the quarter-loop cap,
+    // so `fade` is 0.25 exactly: fade-in window [0.75, 1) of each cycle,
+    // fade-out window [0, 0.25) of every cycle after the first.
+    function tableWithXfade(xfadeSec?: number) {
+      return createFrameLookupTable(
+        [
+          {
+            id: "hero",
+            src: "clip.webm",
+            start: 0,
+            end: 5,
+            mediaStart: 0,
+            loop: true,
+            hasAudio: false,
+            ...(xfadeSec ? { xfadeSec } : {}),
+          },
+        ],
+        [fakeExtracted(30, 30)],
+      );
+    }
+
+    it("emits no overlay without data-xfade-sec (the historical hard cut)", () => {
+      const table = tableWithXfade();
+      expect(table.getActiveFramePayloads(0.875).get("hero")?.overlay).toBeUndefined();
+      expect(table.getActiveFramePayloads(1.1).get("hero")?.overlay).toBeUndefined();
+    });
+
+    it("never dissolves over the clip's FIRST head play (no wrap yet)", () => {
+      const table = tableWithXfade(0.25);
+      expect(table.getActiveFramePayloads(0.1).get("hero")?.overlay).toBeUndefined();
+    });
+
+    it("fades the moving head IN over the tail with smoothstep easing", () => {
+      const table = tableWithXfade(0.25);
+      // t = 0.875 → wrapped 0.875, window opens at 0.75 → overlayTime 0.125.
+      // smoothstep(0.5) = 0.5; head frame = floor(0.125 × 30) = 3.
+      const payload = table.getActiveFramePayloads(0.875).get("hero");
+      expect(payload?.frameIndex).toBe(26); // the tail keeps playing under it
+      expect(payload?.overlay?.frameIndex).toBe(3);
+      expect(payload?.overlay?.opacity).toBeCloseTo(0.5);
+    });
+
+    it("freezes the fade-out on the frame the fade-in reached, dissolving as the replay converges", () => {
+      const table = tableWithXfade(0.25);
+      // t = 1.1 → wrapped 0.1, rawLocal 1.1 ≥ loop 1 → frozen at fade (0.25s
+      // → frame 7); opacity = 1 − smoothstep(0.1 / 0.25) = 1 − smoothstep(0.4).
+      const payload = table.getActiveFramePayloads(1.1).get("hero");
+      expect(payload?.frameIndex).toBe(3); // the restarted head underneath
+      expect(payload?.overlay?.frameIndex).toBe(7);
+      const t = 0.4;
+      expect(payload?.overlay?.opacity).toBeCloseTo(1 - t * t * (3 - 2 * t));
+    });
+
+    it("goes quiet between the two halves of the joint", () => {
+      const table = tableWithXfade(0.25);
+      expect(table.getActiveFramePayloads(1.5).get("hero")?.overlay).toBeUndefined();
+    });
+
+    it("fades again on every later wrap, not just the first", () => {
+      const table = tableWithXfade(0.25);
+      const payload = table.getActiveFramePayloads(2.875).get("hero");
+      expect(payload?.overlay?.opacity).toBeCloseTo(0.5);
+    });
+
+    it("clamps an oversized xfadeSec to a quarter of the loop", () => {
+      const table = tableWithXfade(10);
+      // fade clamps to 0.25, so 0.5 (mid-cycle) is OUTSIDE the window.
+      expect(table.getActiveFramePayloads(0.5).get("hero")?.overlay).toBeUndefined();
+      expect(table.getActiveFramePayloads(0.875).get("hero")?.overlay?.opacity).toBeCloseTo(0.5);
+    });
   });
 });
 

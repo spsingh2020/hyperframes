@@ -37,6 +37,17 @@ export interface VideoElement {
   mediaStart: number;
   loop: boolean;
   hasAudio: boolean;
+  /**
+   * Loop seam cross-fade half-length in seconds, from `data-xfade-sec`.
+   * When set on a looped video, the frame injector blends the clip's head
+   * over its tail across each loop wrap instead of hard-cutting: the head
+   * fades IN (smoothstep, moving) over the last `xfadeSec` seconds of the
+   * cycle, then the frame the fade-in reached dissolves OUT (frozen) over
+   * the first `xfadeSec` seconds of the next cycle while the restarted
+   * clip converges on it. Clamped to a quarter of the loop at lookup time.
+   * Absent or 0 keeps the historical hard cut.
+   */
+  xfadeSec?: number;
 }
 
 export interface ExtractedFrames {
@@ -124,6 +135,10 @@ export function parseVideoElements(html: string): VideoElement[] {
     const mediaStartAttr = el.getAttribute("data-media-start");
     const hasAudioAttr = el.getAttribute("data-has-audio");
 
+    const xfadeAttr = el.getAttribute("data-xfade-sec");
+    const xfadeParsed = xfadeAttr ? parseFloat(xfadeAttr) : NaN;
+    const xfadeSec = Number.isFinite(xfadeParsed) && xfadeParsed > 0 ? xfadeParsed : 0;
+
     const start = startAttr ? parseFloat(startAttr) : 0;
     // Derive end from data-end → data-start+data-duration → Infinity (natural duration).
     // The caller (htmlCompiler) clamps Infinity to the composition's absoluteEnd.
@@ -144,6 +159,8 @@ export function parseVideoElements(html: string): VideoElement[] {
       mediaStart: mediaStartAttr ? parseFloat(mediaStartAttr) : 0,
       loop: el.hasAttribute("loop"),
       hasAudio: hasAudioAttr === "true",
+      // Only carried when meaningful, so plan JSON and fixtures stay lean.
+      ...(xfadeSec > 0 ? { xfadeSec } : {}),
     });
   }
 
@@ -928,6 +945,18 @@ export function getFrameAtTime(
   return extracted.framePaths.get(frameIndex) || null;
 }
 
+/**
+ * One video's injectable state at a point in time: the base frame that
+ * replaces the native <video>, plus — only inside a looped video's seam
+ * window — a second frame blended on top at `opacity` (see
+ * `FrameLookupTable.loopSeamOverlay`).
+ */
+export interface ActiveFramePayload {
+  framePath: string;
+  frameIndex: number;
+  overlay?: { framePath: string; frameIndex: number; opacity: number };
+}
+
 export class FrameLookupTable {
   private videos: Map<
     string,
@@ -937,6 +966,7 @@ export class FrameLookupTable {
       end: number;
       mediaStart: number;
       loop: boolean;
+      xfadeSec: number;
     }
   > = new Map();
   private orderedVideos: Array<{
@@ -957,8 +987,9 @@ export class FrameLookupTable {
     end: number,
     mediaStart: number,
     loop = false,
+    xfadeSec = 0,
   ): void {
-    this.videos.set(extracted.videoId, { extracted, start, end, mediaStart, loop });
+    this.videos.set(extracted.videoId, { extracted, start, end, mediaStart, loop, xfadeSec });
     this.orderedVideos = Array.from(this.videos.entries())
       .map(([videoId, video]) => ({ videoId, ...video }))
       .sort((a, b) => a.start - b.start);
@@ -1017,15 +1048,14 @@ export class FrameLookupTable {
     this.lastTime = globalTime;
   }
 
-  getActiveFramePayloads(
-    globalTime: number,
-  ): Map<string, { framePath: string; frameIndex: number }> {
-    const frames = new Map<string, { framePath: string; frameIndex: number }>();
+  getActiveFramePayloads(globalTime: number): Map<string, ActiveFramePayload> {
+    const frames = new Map<string, ActiveFramePayload>();
     this.refreshActiveSet(globalTime);
     for (const videoId of this.activeVideoIds) {
       const video = this.videos.get(videoId);
       if (!video) continue;
-      let localTime = globalTime - video.start;
+      const rawLocalTime = globalTime - video.start;
+      let localTime = rawLocalTime;
       const loopDuration = Math.max(0, video.extracted.metadata.durationSeconds - video.mediaStart);
       if (video.loop && loopDuration > 0 && localTime >= loopDuration) {
         localTime %= loopDuration;
@@ -1041,9 +1071,78 @@ export class FrameLookupTable {
       if (frameIndex < 0 || frameIndex >= video.extracted.totalFrames) continue;
       const framePath = video.extracted.framePaths.get(frameIndex);
       if (!framePath) continue;
-      frames.set(videoId, { framePath, frameIndex });
+      const payload: ActiveFramePayload = { framePath, frameIndex };
+      const overlay = this.loopSeamOverlay(video, rawLocalTime, localTime, loopDuration);
+      if (overlay) payload.overlay = overlay;
+      frames.set(videoId, payload);
     }
     return frames;
+  }
+
+  /**
+   * The loop seam cross-fade overlay for one looped video, or null outside
+   * the seam window (the overwhelmingly common case).
+   *
+   * The blend is a triangle centred on the wrap, mirroring the editor
+   * runtime that previews these compositions:
+   *
+   *   - Fade-in half — the last `fade` seconds of each cycle: the clip's
+   *     HEAD (moving, frame at `wrapped - (loopDuration - fade)`) rises
+   *     0→1 over the tail. A true crossfade: different content, both
+   *     streams moving.
+   *   - Fade-out half — the first `fade` seconds of the NEXT cycle: the
+   *     frame the fade-in reached (frozen at `fade`) dissolves 1→0 while
+   *     the restarted clip converges on it underneath. Frozen on purpose —
+   *     a moving overlay here shows the head twice at an offset, a
+   *     double-exposure echo.
+   *
+   * Both halves are smoothstep-eased. The fade-out half requires an actual
+   * wrap (`rawLocalTime >= loopDuration`), so the first head play of the
+   * clip is never dissolved over. `fade` is clamped to a quarter of the
+   * loop so micro-loops keep a hard majority of unblended content.
+   */
+  private loopSeamOverlay(
+    video: {
+      extracted: ExtractedFrames;
+      loop: boolean;
+      xfadeSec: number;
+    },
+    rawLocalTime: number,
+    wrappedTime: number,
+    loopDuration: number,
+  ): NonNullable<ActiveFramePayload["overlay"]> | null {
+    if (!video.loop || video.xfadeSec <= 0 || loopDuration <= 0) return null;
+    const fade = Math.min(video.xfadeSec, loopDuration / 4);
+    if (fade <= 0) return null;
+
+    const smoothstep = (t: number): number => {
+      const c = t < 0 ? 0 : t > 1 ? 1 : t;
+      return c * c * (3 - 2 * c);
+    };
+
+    let overlayTime: number;
+    let opacity: number;
+    if (wrappedTime >= loopDuration - fade) {
+      // Fade-in: the head, moving, rising over the tail.
+      overlayTime = wrappedTime - (loopDuration - fade);
+      opacity = smoothstep(overlayTime / fade);
+    } else if (wrappedTime < fade && rawLocalTime >= loopDuration) {
+      // Fade-out: frozen on the frame the fade-in reached, dissolving out.
+      overlayTime = fade;
+      opacity = 1 - smoothstep(wrappedTime / fade);
+    } else {
+      return null;
+    }
+    if (opacity <= 0.001) return null;
+
+    let overlayFrameIndex = Math.floor(overlayTime * video.extracted.fps);
+    if (overlayFrameIndex >= video.extracted.totalFrames) {
+      overlayFrameIndex = video.extracted.totalFrames - 1;
+    }
+    if (overlayFrameIndex < 0) return null;
+    const framePath = video.extracted.framePaths.get(overlayFrameIndex);
+    if (!framePath) return null;
+    return { framePath, frameIndex: overlayFrameIndex, opacity };
   }
 
   getActiveFrames(globalTime: number): Map<string, string> {
@@ -1081,7 +1180,16 @@ export function createFrameLookupTable(
 
   for (const video of videos) {
     const ext = extractedMap.get(video.id);
-    if (ext) table.addVideo(ext, video.start, video.end, video.mediaStart, video.loop);
+    if (ext) {
+      table.addVideo(
+        ext,
+        video.start,
+        video.end,
+        video.mediaStart,
+        video.loop,
+        video.xfadeSec ?? 0,
+      );
+    }
   }
 
   return table;

@@ -52,6 +52,26 @@ The producer orchestrates the full render pipeline:
   </Step>
 </Steps>
 
+### Loop seam cross-fade
+
+A looped video hard-cuts every time it wraps back to its first frame. Stamp
+`data-xfade-sec` on a `<video loop>` element to have the frame injector blend
+the joint instead:
+
+```html
+<video src="clip.mp4" loop data-start="0" data-duration="20" data-xfade-sec="0.2"></video>
+```
+
+The value is the fade half-length in seconds (clamped to a quarter of the
+loop). Across each wrap the injector overlays a second frame image: the clip's
+head fades in (smoothstep) over the moving tail during the last
+`data-xfade-sec` seconds of the cycle, then the frame the fade-in reached
+dissolves out — frozen, so the head is never double-exposed against its own
+replay — over the first `data-xfade-sec` seconds of the next cycle while the
+restarted clip converges on it. The first play of the head is never dissolved
+over, and the overlay's opacity multiplies any GSAP-animated opacity on the
+video itself. Videos without the attribute keep the historical hard cut.
+
 ## Programmatic Usage
 
 The producer uses a two-step API: create a render job configuration, then execute it.

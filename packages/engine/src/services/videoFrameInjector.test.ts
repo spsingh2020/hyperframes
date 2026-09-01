@@ -10,6 +10,156 @@ const { createFrameSourceCache } = __testing;
 
 const SHARED_STATS = { evictions: 0, oversizedRejections: 0 };
 
+// ── createVideoFrameInjector: loop seam overlay plumbing ──────────────────────
+//
+// The hook is exercised with a REAL FrameLookupTable over on-disk frame
+// files and a fake Page that records every evaluate() — proving the overlay
+// reaches the page payload and that the dedup key tracks the fade's opacity
+// ramp, not just the base frame index.
+import { createVideoFrameInjector } from "./videoFrameInjector.js";
+import { createFrameLookupTable, type ExtractedFrames } from "./videoFrameExtractor.js";
+import { type Page } from "puppeteer-core";
+
+describe("createVideoFrameInjector — loop seam overlay", () => {
+  let dir2: string;
+
+  beforeEach(() => {
+    dir2 = mkdtempSync(join(tmpdir(), "hf-injector-overlay-test-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  function extractedOnDisk(totalFrames: number, fps: number): ExtractedFrames {
+    const framePaths = new Map<number, string>();
+    for (let i = 0; i < totalFrames; i += 1) {
+      const p = join(dir2, `frame-${i}.jpg`);
+      writeFileSync(p, Buffer.alloc(8, i));
+      framePaths.set(i, p);
+    }
+    return {
+      videoId: "hero",
+      srcPath: "clip.mp4",
+      outputDir: dir2,
+      framePattern: "frame-%d.jpg",
+      fps,
+      totalFrames,
+      metadata: {
+        durationSeconds: totalFrames / fps,
+        width: 320,
+        height: 180,
+        fps,
+        hasAudio: false,
+        videoCodec: "h264",
+        colorSpace: { colorTransfer: "bt709", colorPrimaries: "bt709", colorSpace: "bt709" },
+        isVFR: false,
+        hasAlpha: false,
+      },
+      framePaths,
+      ownedByLookup: true,
+    };
+  }
+
+  function fakePage() {
+    const calls: Array<unknown[]> = [];
+    const page = {
+      evaluate: async (...args: unknown[]) => {
+        calls.push(args);
+      },
+    } as unknown as Page;
+    return { page, calls };
+  }
+
+  function hookWithXfade() {
+    // 30 frames @ 30fps → 1s loop; xfadeSec 0.25 (== the quarter-loop cap).
+    const table = createFrameLookupTable(
+      [
+        {
+          id: "hero",
+          src: "clip.mp4",
+          start: 0,
+          end: 5,
+          mediaStart: 0,
+          loop: true,
+          hasAudio: false,
+          xfadeSec: 0.25,
+        },
+      ],
+      [extractedOnDisk(30, 30)],
+    );
+    const hook = createVideoFrameInjector(table);
+    if (!hook) throw new Error("hook was null");
+    return hook;
+  }
+
+  /** The inject-batch evaluate carries the items array as its second arg. */
+  function injectedItems(calls: Array<unknown[]>): Array<{
+    videoId: string;
+    dataUri: string;
+    overlay?: { dataUri: string; opacity: number } | null;
+  }> | null {
+    // calls[n] = [fn, items, visualProperties] for injectVideoFramesBatch,
+    // [fn, ids] for syncVideoFrameVisibility. The items array is the one
+    // whose entries carry a dataUri.
+    for (const call of calls) {
+      const candidate = call[1];
+      if (
+        Array.isArray(candidate) &&
+        candidate.length > 0 &&
+        typeof (candidate[0] as { dataUri?: string }).dataUri === "string"
+      ) {
+        return candidate as ReturnType<typeof injectedItems> & unknown[];
+      }
+    }
+    return null;
+  }
+
+  it("passes the overlay (frame + opacity) to the page inside the seam window", async () => {
+    const hook = hookWithXfade();
+    const { page, calls } = fakePage();
+    await hook(page, 0.875); // fade-in midpoint → overlay frame 3, opacity 0.5
+    const items = injectedItems(calls);
+    expect(items).not.toBeNull();
+    expect(items![0].videoId).toBe("hero");
+    expect(items![0].overlay?.opacity).toBeCloseTo(0.5);
+    expect(items![0].overlay?.dataUri.startsWith("data:image/jpeg;base64,")).toBe(true);
+  });
+
+  it("re-injects while ONLY the overlay's opacity ramps (same base frame)", async () => {
+    const hook = hookWithXfade();
+    const { page, calls } = fakePage();
+    // Two times inside one base frame (frame 26 spans 0.8666..-0.9): the
+    // opacity differs, so the second call must inject again.
+    await hook(page, 0.87);
+    const afterFirst = calls.length;
+    await hook(page, 0.88);
+    const items = injectedItems(calls.slice(afterFirst));
+    expect(items).not.toBeNull();
+  });
+
+  it("dedups a repeat of the exact same time (no second inject)", async () => {
+    const hook = hookWithXfade();
+    const { page, calls } = fakePage();
+    await hook(page, 0.875);
+    const afterFirst = calls.length;
+    await hook(page, 0.875);
+    const items = injectedItems(calls.slice(afterFirst));
+    expect(items).toBeNull();
+  });
+
+  it("sends overlay: null outside the window so the page hides a stale overlay", async () => {
+    const hook = hookWithXfade();
+    const { page, calls } = fakePage();
+    await hook(page, 0.875); // in-window: overlay present
+    const afterFirst = calls.length;
+    await hook(page, 1.5); // mid-cycle: overlay must clear
+    const items = injectedItems(calls.slice(afterFirst));
+    expect(items).not.toBeNull();
+    expect(items![0].overlay).toBeNull();
+  });
+});
+
 describe("frame source cache eviction", () => {
   let dir: string;
 

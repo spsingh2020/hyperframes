@@ -166,32 +166,51 @@ export function createVideoFrameInjector(
   );
   const bytesLimit = bytesLimitMb * 1024 * 1024;
   const frameCache = createFrameSourceCache(entryLimit, bytesLimit, config?.frameSrcResolver);
-  const lastInjectedFrameByVideo = new Map<string, number>();
+  // Dedup key per video: base frame index + the loop-seam overlay's frame
+  // and (quantized) opacity. A plain frame-index key would skip re-injection
+  // while a seam fade ramps the overlay's opacity across frames that keep
+  // the same base image.
+  const lastInjectedKeyByVideo = new Map<string, string>();
 
   return async (page: Page, time: number) => {
     const activePayloads = frameLookup.getActiveFramePayloads(time);
 
-    const updates: Array<{ videoId: string; dataUri: string; frameIndex: number }> = [];
+    interface InjectorUpdate {
+      videoId: string;
+      dataUri: string;
+      overlay: { dataUri: string; opacity: number } | null;
+      key: string;
+    }
+    const updates: Array<InjectorUpdate> = [];
     const activeIds = new Set<string>();
     if (activePayloads.size > 0) {
-      const pendingReads: Array<Promise<{ videoId: string; dataUri: string; frameIndex: number }>> =
-        [];
+      const pendingReads: Array<Promise<InjectorUpdate>> = [];
       for (const [videoId, payload] of activePayloads) {
         activeIds.add(videoId);
-        const lastFrameIndex = lastInjectedFrameByVideo.get(videoId);
-        if (lastFrameIndex === payload.frameIndex) continue;
+        const key = payload.overlay
+          ? `${payload.frameIndex}|${payload.overlay.frameIndex}|${payload.overlay.opacity.toFixed(3)}`
+          : String(payload.frameIndex);
+        if (lastInjectedKeyByVideo.get(videoId) === key) continue;
+        const overlay = payload.overlay;
         pendingReads.push(
-          frameCache
-            .get(payload.framePath)
-            .then((dataUri) => ({ videoId, dataUri, frameIndex: payload.frameIndex })),
+          Promise.all([
+            frameCache.get(payload.framePath),
+            overlay ? frameCache.get(overlay.framePath) : Promise.resolve(null),
+          ]).then(([dataUri, overlayUri]) => ({
+            videoId,
+            dataUri,
+            overlay:
+              overlay && overlayUri ? { dataUri: overlayUri, opacity: overlay.opacity } : null,
+            key,
+          })),
         );
       }
       updates.push(...(await Promise.all(pendingReads)));
     }
 
-    for (const videoId of Array.from(lastInjectedFrameByVideo.keys())) {
+    for (const videoId of Array.from(lastInjectedKeyByVideo.keys())) {
       if (!activeIds.has(videoId)) {
-        lastInjectedFrameByVideo.delete(videoId);
+        lastInjectedKeyByVideo.delete(videoId);
       }
     }
 
@@ -199,10 +218,10 @@ export function createVideoFrameInjector(
     if (updates.length > 0) {
       await injectVideoFramesBatch(
         page,
-        updates.map((u) => ({ videoId: u.videoId, dataUri: u.dataUri })),
+        updates.map((u) => ({ videoId: u.videoId, dataUri: u.dataUri, overlay: u.overlay })),
       );
       for (const update of updates) {
-        lastInjectedFrameByVideo.set(update.videoId, update.frameIndex);
+        lastInjectedKeyByVideo.set(update.videoId, update.key);
       }
     }
   };
@@ -241,6 +260,8 @@ export async function hideVideoElements(page: Page, videoIds: string[]): Promise
         el.style.setProperty("visibility", "hidden", "important");
         const img = document.getElementById(`__render_frame_${id}__`);
         if (img) img.style.setProperty("visibility", "hidden", "important");
+        const overlay = document.getElementById(`__render_frame_overlay_${id}__`);
+        if (overlay) overlay.style.setProperty("visibility", "hidden", "important");
       }
     }
   }, videoIds);
@@ -258,6 +279,8 @@ export async function showVideoElements(page: Page, videoIds: string[]): Promise
         el.style.removeProperty("visibility");
         const img = document.getElementById(`__render_frame_${id}__`);
         if (img) img.style.removeProperty("visibility");
+        const overlay = document.getElementById(`__render_frame_overlay_${id}__`);
+        if (overlay) overlay.style.removeProperty("visibility");
       }
     }
   }, videoIds);
