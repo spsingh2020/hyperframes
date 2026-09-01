@@ -295,6 +295,27 @@ describe("FrameLookupTable", () => {
       );
     }
 
+    it("ignores data-xfade-sec on a NON-looping video — loop is the trigger, the attr is only the length", () => {
+      const table = createFrameLookupTable(
+        [
+          {
+            id: "hero",
+            src: "clip.webm",
+            start: 0,
+            end: 5,
+            mediaStart: 0,
+            loop: false,
+            hasAudio: false,
+            xfadeSec: 0.25,
+          },
+        ],
+        [fakeExtracted(30, 30)],
+      );
+      const payload = table.getActiveFramePayloads(0.875).get("hero");
+      expect(payload).toBeDefined(); // the base frame still injects normally
+      expect(payload?.overlay).toBeUndefined();
+    });
+
     it("emits no overlay without data-xfade-sec (the historical hard cut)", () => {
       const table = tableWithXfade();
       expect(table.getActiveFramePayloads(0.875).get("hero")?.overlay).toBeUndefined();
